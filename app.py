@@ -1,232 +1,195 @@
-import time
-from datetime import datetime
+import json, sqlite3
+from pathlib import Path
+from datetime import datetime, date
 import requests
 import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-BASE = "https://api.bithumb.com"
-START_CASH = 500_000
-BUY_KRW = 100_000
-MAX_POSITIONS = 2
-TAKE_PROFIT = 0.012
-STOP_LOSS = -0.008
-DAILY_STOP = 10_000
+DB = Path(__file__).with_name("trader.sqlite3")
+API = "https://api.bithumb.com"
+DEFAULT = {
+    "budget": 500000, "order": 100000, "max_positions": 2,
+    "mode": "자동 선정", "coins": ["KRW-BTC", "KRW-ETH"],
+    "tp": 1.2, "sl": 0.8, "daily_stop": 10000,
+    "loss_streak_stop": 3, "running": False
+}
+st.set_page_config(page_title="Bithumb Auto Trader v2", page_icon="📈", layout="wide")
+st_autorefresh(interval=15000, key="refresh")
 
-st.set_page_config(page_title="Bithumb Auto Trader", page_icon="📈", layout="wide")
+def db():
+    c = sqlite3.connect(DB, timeout=20)
+    c.row_factory = sqlite3.Row
+    return c
+
+def init():
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, data TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, cash REAL, realized REAL, day TEXT, day_pnl REAL, streak INTEGER)")
+        c.execute("CREATE TABLE IF NOT EXISTS positions(market TEXT PRIMARY KEY, qty REAL, entry REAL, cost REAL, tp REAL, sl REAL, opened TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, market TEXT, side TEXT, price REAL, qty REAL, pnl REAL, pct REAL, memo TEXT)")
+        if not c.execute("SELECT 1 FROM settings WHERE id=1").fetchone():
+            c.execute("INSERT INTO settings VALUES(1,?)", (json.dumps(DEFAULT),))
+        if not c.execute("SELECT 1 FROM account WHERE id=1").fetchone():
+            c.execute("INSERT INTO account VALUES(1,500000,0,?,0,0)", (date.today().isoformat(),))
+
+def settings():
+    with db() as c: d = json.loads(c.execute("SELECT data FROM settings WHERE id=1").fetchone()["data"])
+    return {**DEFAULT, **d}
+
+def save_settings(d):
+    with db() as c: c.execute("UPDATE settings SET data=? WHERE id=1", (json.dumps(d),))
+
+def acct():
+    with db() as c: return dict(c.execute("SELECT * FROM account WHERE id=1").fetchone())
+
+def update_acct(**kw):
+    if kw:
+        with db() as c: c.execute("UPDATE account SET "+",".join(k+"=?" for k in kw)+" WHERE id=1", tuple(kw.values()))
+
+def positions():
+    with db() as c: return [dict(x) for x in c.execute("SELECT * FROM positions")]
+
+def log(market, side, price, qty, pnl=0, pct=0, memo=""):
+    with db() as c:
+        c.execute("INSERT INTO trades(at,market,side,price,qty,pnl,pct,memo) VALUES(?,?,?,?,?,?,?,?)",
+                  (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),market,side,price,qty,pnl,pct,memo))
 
 @st.cache_data(ttl=20)
-def get_markets():
-    r = requests.get(f"{BASE}/v1/market/all", params={"is_details": "false"}, timeout=10)
-    r.raise_for_status()
-    data = r.json()
-    return [x for x in data if x.get("market", "").startswith("KRW-")]
+def markets():
+    r=requests.get(API+"/v1/market/all",params={"is_details":"false"},timeout=12); r.raise_for_status()
+    return [x["market"] for x in r.json() if x["market"].startswith("KRW-")]
 
 @st.cache_data(ttl=10)
-def get_tickers(markets):
-    if not markets:
-        return []
-    out = []
-    # Keep request batches modest.
-    for i in range(0, len(markets), 50):
-        batch = markets[i:i+50]
-        r = requests.get(f"{BASE}/v1/ticker", params={"markets": ",".join(batch)}, timeout=12)
-        r.raise_for_status()
+def tickers(ms):
+    out=[]
+    for i in range(0,len(ms),50):
+        r=requests.get(API+"/v1/ticker",params={"markets":",".join(ms[i:i+50])},timeout=12); r.raise_for_status()
         out.extend(r.json())
     return out
 
-@st.cache_data(ttl=45)
-def get_candles(market):
-    r = requests.get(
-        f"{BASE}/v1/candles/minutes/5",
-        params={"market": market, "count": 30},
-        timeout=10
-    )
-    r.raise_for_status()
+@st.cache_data(ttl=40)
+def candles(m):
+    r=requests.get(API+"/v1/candles/minutes/5",params={"market":m,"count":30},timeout=12); r.raise_for_status()
     return r.json()
 
-def score_market(ticker):
-    market = ticker["market"]
+def score(m):
     try:
-        candles = get_candles(market)
-        if len(candles) < 22:
-            return None
-        # API returns newest first; reverse to chronological order.
-        df = pd.DataFrame(candles[::-1])
-        close = pd.to_numeric(df["trade_price"])
-        volume = pd.to_numeric(df["candle_acc_trade_volume"])
-        last = float(close.iloc[-1])
-        ma5 = float(close.tail(5).mean())
-        ma20 = float(close.tail(20).mean())
-        avg_vol = float(volume.tail(20).iloc[:-1].mean()) if len(volume) > 2 else 0
-        vol_ratio = float(volume.iloc[-1] / avg_vol) if avg_vol > 0 else 0
-        change_5 = float((last / close.iloc[-2] - 1) * 100) if close.iloc[-2] else 0
-        # Conservative filter: trend positive, volume expansion, avoid extreme single-candle spike.
-        if ma5 <= ma20 or last <= ma5 or vol_ratio < 1.5 or change_5 > 2.5:
-            return None
-        score = (vol_ratio * 2) + max(change_5, 0) + ((ma5 / ma20 - 1) * 100)
-        return {
-            "market": market,
-            "price": last,
-            "score": score,
-            "volume_ratio": vol_ratio,
-            "change_5m_pct": change_5
-        }
-    except Exception:
-        return None
+        d=pd.DataFrame(candles(m)[::-1])
+        if len(d)<22:return None
+        close=pd.to_numeric(d.trade_price); vol=pd.to_numeric(d.candle_acc_trade_volume)
+        last=float(close.iloc[-1]); ma5=float(close.tail(5).mean()); ma20=float(close.tail(20).mean())
+        avg=float(vol.tail(20).iloc[:-1].mean()); vr=float(vol.iloc[-1]/avg) if avg>0 else 0
+        ch=(last/float(close.iloc[-2])-1)*100
+        if ma5<=ma20 or last<=ma5 or vr<1.5 or ch>2.5:return None
+        return (vr*2+max(ch,0)+(ma5/ma20-1)*100,m)
+    except Exception:return None
 
-def init_state():
-    defaults = {
-        "cash": START_CASH,
-        "positions": {},
-        "trades": [],
-        "realized_pnl": 0.0,
-        "day_start": datetime.now().date().isoformat(),
-        "halted": False,
-        "paper_mode": True
-    }
-    for k, v in defaults.items():
-        if k not in st.session_state:
-            st.session_state[k] = v
+def cycle(cfg, tm, all_t):
+    a=acct()
+    if a["day"]!=date.today().isoformat():
+        update_acct(day=date.today().isoformat(),day_pnl=0,streak=0); a=acct()
+    # Manage exits regardless of pause state.
+    for p in positions():
+        if p["market"] not in tm: continue
+        price=float(tm[p["market"]]["trade_price"]); ret=price/p["entry"]-1
+        if ret>=p["tp"]/100 or ret<=-p["sl"]/100:
+            pnl=price*p["qty"]-p["cost"]; a=acct()
+            update_acct(cash=a["cash"]+price*p["qty"],realized=a["realized"]+pnl,
+                        day_pnl=a["day_pnl"]+pnl,streak=0 if pnl>=0 else a["streak"]+1)
+            log(p["market"],"모의매도",price,p["qty"],pnl,ret*100,"익절/손절 조건")
+            with db() as c:c.execute("DELETE FROM positions WHERE market=?",(p["market"],))
+    if not cfg["running"]: return
+    a=acct()
+    if a["day_pnl"]<=-abs(cfg["daily_stop"]) or a["streak"]>=cfg["loss_streak_stop"]:return
+    held={p["market"] for p in positions()}
+    if len(held)>=cfg["max_positions"]:return
+    if cfg["mode"]=="직접 선정": scan=cfg["coins"]
+    else:
+        scan=[x["market"] for x in sorted(all_t,key=lambda x:float(x.get("acc_trade_price_24h",0) or 0),reverse=True)[:30]]
+    picks=[score(m) for m in scan if m not in held and m in tm]
+    picks=sorted([x for x in picks if x],reverse=True)
+    for _,m in picks:
+        held={p["market"] for p in positions()}
+        if len(held)>=cfg["max_positions"]:break
+        a=acct(); used=sum(p["cost"] for p in positions())
+        amount=min(cfg["order"],a["cash"],max(0,cfg["budget"]-used))
+        if amount<5000:break
+        price=float(tm[m]["trade_price"]); qty=amount/price
+        update_acct(cash=a["cash"]-amount)
+        with db() as c:
+            c.execute("INSERT OR REPLACE INTO positions VALUES(?,?,?,?,?,?,?)",
+                      (m,qty,price,amount,cfg["tp"],cfg["sl"],datetime.now().isoformat()))
+        log(m,"모의매수",price,qty,memo="전략 조건 충족")
 
-init_state()
-
-st.title("📈 Bithumb Auto Trader")
-st.caption("초기 버전 · 실시간 시세 분석 + 모의매매 · 실제 주문 기능 없음")
-st_autorefresh(interval=15_000, key="auto_refresh")
-
+init()
+cfg=settings()
+st.title("📈 Bithumb Auto Trader v2")
+st.caption("스마트폰 설정형 · SQLite 저장 · 모의매매 전용")
 with st.sidebar:
-    st.subheader("운용 설정")
-    st.metric("모의 원금", f"{START_CASH:,.0f}원")
-    st.metric("1회 매수 한도", f"{BUY_KRW:,.0f}원")
-    st.metric("최대 보유", f"{MAX_POSITIONS}종목")
-    st.metric("익절 / 손절", "+1.2% / -0.8%")
-    st.metric("일일 손실 중단", f"-{DAILY_STOP:,.0f}원")
-    st.warning("현재는 모의매매 전용입니다. 실거래 주문은 전송하지 않습니다.")
-    if st.button("모의 계좌 초기화", use_container_width=True):
-        for k in ["cash", "positions", "trades", "realized_pnl", "day_start", "halted"]:
-            st.session_state.pop(k, None)
-        st.rerun()
-    if st.button("긴급 중단", type="primary", use_container_width=True):
-        st.session_state.halted = True
-        st.success("모의 자동매매가 중단되었습니다.")
-    if st.button("모의매매 재개", use_container_width=True):
-        st.session_state.halted = False
-        st.rerun()
+    st.header("매매 설정")
+    try: choices=markets()
+    except Exception: choices=["KRW-BTC","KRW-ETH","KRW-XRP","KRW-SOL","KRW-DOGE"]
+    with st.form("settings"):
+        budget=st.number_input("총 투자 한도(원)",50000,100000000,int(cfg["budget"]),step=50000)
+        order=st.number_input("1회 매수금액(원)",5000,100000000,int(cfg["order"]),step=5000)
+        maxp=st.selectbox("최대 동시 보유", [1,2,3,4,5],index=[1,2,3,4,5].index(cfg["max_positions"]))
+        mode=st.radio("종목 선정",["자동 선정","직접 선정"],index=0 if cfg["mode"]=="자동 선정" else 1)
+        default=[m for m in cfg["coins"] if m in choices] or choices[:2]
+        coins=st.multiselect("직접 선택할 원화마켓",choices,default=default,disabled=mode!="직접 선정")
+        tp=st.number_input("익절률(%)",0.1,20.0,float(cfg["tp"]),step=0.1)
+        sl=st.number_input("손절률(%)",0.1,20.0,float(cfg["sl"]),step=0.1)
+        daily=st.number_input("일일 손실 중단 한도(원)",1000,10000000,int(cfg["daily_stop"]),step=1000)
+        streak=st.selectbox("연속 손실 중단 횟수",[2,3,4,5,10],index=[2,3,4,5,10].index(cfg["loss_streak_stop"]))
+        submitted=st.form_submit_button("설정 저장",use_container_width=True)
+    if submitted:
+        if order>budget: st.error("1회 매수금액은 총 투자 한도 이하여야 합니다.")
+        elif mode=="직접 선정" and not coins: st.error("직접 선정할 코인을 한 개 이상 고르세요.")
+        else:
+            cfg.update(budget=int(budget),order=int(order),max_positions=maxp,mode=mode,coins=coins,tp=tp,sl=sl,daily_stop=int(daily),loss_streak_stop=streak)
+            save_settings(cfg); st.success("설정 저장 완료. 기존 보유분은 진입 당시 익절/손절 기준을 유지합니다."); st.rerun()
+    cfg=settings()
+    st.divider(); st.header("자동매매 제어")
+    if cfg["running"]:
+        st.success("모의매매 시작 상태")
+        if st.button("신규 매수 일시 중지",use_container_width=True):
+            cfg["running"]=False;save_settings(cfg);st.rerun()
+    else:
+        st.warning("모의매매 중지 상태")
+        if st.button("모의 자동매매 시작",type="primary",use_container_width=True):
+            cfg["running"]=True;save_settings(cfg);st.rerun()
+    if st.button("긴급 정지",use_container_width=True):
+        cfg["running"]=False;save_settings(cfg);st.warning("신규 매수를 중단했습니다. 기존 보유분의 익절/손절 감시는 계속합니다.");st.rerun()
 
 try:
-    markets_data = get_markets()
-    market_codes = [x["market"] for x in markets_data]
-    tickers = get_tickers(market_codes)
+    ms=markets(); ts=tickers(ms); tm={x["market"]:x for x in ts}
 except Exception as e:
-    st.error(f"빗썸 공개 시세를 불러오지 못했습니다: {e}")
-    st.stop()
-
-ticker_map = {x["market"]: x for x in tickers}
-krw_total = st.session_state.cash
-unrealized = 0.0
-for market, pos in st.session_state.positions.items():
-    current = ticker_map.get(market, {}).get("trade_price", pos["avg_price"])
-    unrealized += (float(current) - pos["avg_price"]) * pos["qty"]
-
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("현금 잔액", f"{st.session_state.cash:,.0f}원")
-c2.metric("보유 종목", f"{len(st.session_state.positions)} / {MAX_POSITIONS}")
-c3.metric("실현 손익", f"{st.session_state.realized_pnl:,.0f}원")
-c4.metric("평가손익", f"{unrealized:,.0f}원")
-
-# Candidate ranking: highest KRW turnover first, then apply candle strategy.
-ranked = sorted(
-    tickers,
-    key=lambda x: float(x.get("acc_trade_price_24h", 0) or 0),
-    reverse=True
-)[:30]
-
-candidates = []
-if not st.session_state.halted:
-    for t in ranked:
-        result = score_market(t)
-        if result:
-            candidates.append(result)
-    candidates.sort(key=lambda x: x["score"], reverse=True)
-
-# Simulated exits
-for market, pos in list(st.session_state.positions.items()):
-    price = float(ticker_map.get(market, {}).get("trade_price", pos["avg_price"]))
-    pnl_pct = price / pos["avg_price"] - 1
-    if pnl_pct >= TAKE_PROFIT or pnl_pct <= STOP_LOSS or st.session_state.halted:
-        proceeds = price * pos["qty"]
-        pnl = proceeds - pos["cost"]
-        st.session_state.cash += proceeds
-        st.session_state.realized_pnl += pnl
-        st.session_state.trades.append({
-            "시간": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "마켓": market, "구분": "모의매도", "가격": price,
-            "손익": pnl, "수익률(%)": pnl_pct * 100
-        })
-        del st.session_state.positions[market]
-
-# Simulated entries
-if not st.session_state.halted:
-    for cand in candidates:
-        if len(st.session_state.positions) >= MAX_POSITIONS:
-            break
-        market = cand["market"]
-        if market in st.session_state.positions or st.session_state.cash < BUY_KRW:
-            continue
-        price = cand["price"]
-        qty = BUY_KRW / price
-        st.session_state.cash -= BUY_KRW
-        st.session_state.positions[market] = {
-            "avg_price": price, "qty": qty, "cost": BUY_KRW,
-            "bought_at": datetime.now().isoformat()
-        }
-        st.session_state.trades.append({
-            "시간": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "마켓": market, "구분": "모의매수", "가격": price,
-            "손익": 0, "수익률(%)": 0
-        })
-
-st.subheader("자동 선정 매수 후보")
-if candidates:
-    st.dataframe(pd.DataFrame(candidates)[
-        ["market", "price", "score", "volume_ratio", "change_5m_pct"]
-    ].rename(columns={
-        "market": "코인", "price": "현재가", "score": "전략점수",
-        "volume_ratio": "거래량배수", "change_5m_pct": "5분변동률(%)"
-    }), use_container_width=True, hide_index=True)
-else:
-    st.info("현재 조건을 충족하는 매수 후보가 없습니다. 무리하게 매수하지 않습니다.")
-
-st.subheader("모의 보유 종목")
-rows = []
-for market, pos in st.session_state.positions.items():
-    price = float(ticker_map.get(market, {}).get("trade_price", pos["avg_price"]))
-    pnl = (price - pos["avg_price"]) * pos["qty"]
-    rows.append({
-        "코인": market, "매수가": pos["avg_price"], "현재가": price,
-        "평가손익": pnl, "수익률(%)": (price / pos["avg_price"] - 1) * 100
-    })
-if rows:
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-else:
-    st.write("현재 모의 보유 종목이 없습니다.")
-
+    st.error(f"빗썸 공개 시세 조회 오류: {e}");st.stop()
+cfg=settings();cycle(cfg,tm,ts);a=acct();ps=positions()
+unreal=0; invested=0
+for p in ps:
+    price=float(tm.get(p["market"],{}).get("trade_price",p["entry"]))
+    unreal+=(price-p["entry"])*p["qty"];invested+=p["cost"]
+c1,c2,c3,c4=st.columns(4)
+c1.metric("모의 현금",f"{a['cash']:,.0f}원");c2.metric("보유 종목",f"{len(ps)}/{cfg['max_positions']}")
+c3.metric("실현 손익",f"{a['realized']:,.0f}원");c4.metric("평가 손익",f"{unreal:,.0f}원")
+st.subheader("현재 설정")
+st.write(f"총 한도 {cfg['budget']:,}원 · 1회 매수 {cfg['order']:,}원 · {cfg['mode']} · 익절 +{cfg['tp']}% · 손절 -{cfg['sl']}%")
+st.caption(f"투입 원금 {invested:,.0f}원 · 오늘 실현손익 {a['day_pnl']:,.0f}원 · 연속 손실 {a['streak']}회")
+st.subheader("보유 종목")
+rows=[]
+for p in ps:
+    price=float(tm.get(p["market"],{}).get("trade_price",p["entry"]))
+    rows.append({"코인":p["market"],"매수가":p["entry"],"현재가":price,"투입금":p["cost"],
+                 "평가손익":(price-p["entry"])*p["qty"],"수익률(%)":(price/p["entry"]-1)*100,
+                 "진입시 익절(%)":p["tp"],"진입시 손절(%)":p["sl"]})
+if rows:st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
+else:st.info("모의 보유 종목이 없습니다.")
 st.subheader("최근 거래 내역")
-if st.session_state.trades:
-    st.dataframe(pd.DataFrame(st.session_state.trades[::-1]).head(30),
-                 use_container_width=True, hide_index=True)
-else:
-    st.write("아직 거래 내역이 없습니다.")
-
-if st.session_state.realized_pnl <= -DAILY_STOP:
-    st.session_state.halted = True
-    st.error("일일 손실 제한에 도달하여 모의매매를 중단했습니다.")
-
-st.caption(
-    "주의: 이 전략은 검증되지 않은 실험용 규칙입니다. 모의매매 결과는 실제 체결, "
-    "수수료, 호가 미끄러짐, 서버 중단을 완전히 반영하지 않습니다. "
-    "페이지 새로고침/세션 종료 시 모의 계좌 데이터가 초기화될 수 있습니다."
-)
-time.sleep(0.2)
-st.caption("화면은 약 15초마다 자동 갱신됩니다.")
+with db() as con: hist=[dict(x) for x in con.execute("SELECT * FROM trades ORDER BY id DESC LIMIT 100")]
+if hist:
+    df=pd.DataFrame(hist).rename(columns={"at":"시간","market":"코인","side":"구분","price":"가격","qty":"수량","pnl":"손익","pct":"수익률(%)","memo":"메모"})
+    st.dataframe(df[["시간","코인","구분","가격","수량","손익","수익률(%)","메모"]],use_container_width=True,hide_index=True)
+else:st.write("거래 내역이 없습니다.")
+st.warning("모의매매 전용입니다. 실제 빗썸 주문은 전송하지 않습니다. 전략 수익성은 검증되지 않았으며 수수료·스프레드·슬리피지를 완전히 반영하지 않습니다.")
+st.caption("설정/거래기록은 SQLite에 저장됩니다. Streamlit 무료 클라우드의 로컬 파일은 재배포나 인스턴스 교체 시 영구 보존이 보장되지 않습니다. 24시간 자동 실행 서버로 사용하지 마세요.")
